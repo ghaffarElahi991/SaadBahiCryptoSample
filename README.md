@@ -250,6 +250,8 @@ python order_stream.py binance SOLUSDT \
   --log-file order_events_binance_margin.jsonl
 ```
 
+The Cross Margin monitor uses Binance's [V2 margin user data stream](https://developers.binance.com/en/docs/products/margin-trading/change-log#2026-09-25), which resolves the `-3086` migration error. It refreshes the listen key in the background and requests a key again on reconnect.
+
 Monitor all Binance symbols:
 
 ```bash

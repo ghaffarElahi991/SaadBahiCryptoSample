@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from typing import Any, TextIO
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 import uuid
 
 from dotenv import load_dotenv
@@ -22,6 +22,9 @@ import websocket
 
 
 BINANCE_USER_WS_URL = "wss://ws-api.binance.com:443/ws-api/v3"
+BINANCE_MARGIN_WS_URL = "wss://fstream.binance.com/private/ws"
+BINANCE_MARGIN_LISTEN_KEY_PATH = "/sapi/v2/margin/listen-key"
+BINANCE_MARGIN_KEEPALIVE_SECONDS = 25 * 60
 OKX_PRIVATE_WS_URL = "wss://ws.okx.com/ws/v5/private"
 OKX_DEMO_PRIVATE_WS_URL = "wss://wspap.okx.com/ws/v5/private"
 CRYPTO_COM_USER_WS_URL = "wss://stream.crypto.com/exchange/v1/user"
@@ -154,7 +157,6 @@ class OrderStreamMonitor:
             lambda: defaultdict(Decimal)
         )
         self.authenticated = False
-        self.margin_token_expiration_ms: int | None = None
         self.log_handle: TextIO | None = (
             open(args.log_file, "a", encoding="utf-8", buffering=1)
             if args.log_file
@@ -232,32 +234,23 @@ class OrderStreamMonitor:
         )
         try:
             if self.exchange == "binance":
-                self.send_binance_subscription(ws)
+                if self.account_type == "cross-margin":
+                    self.authenticated = True  # The listen key authenticates the URL.
+                else:
+                    self.send_binance_subscription(ws)
             elif self.exchange == "okx":
                 self.send_okx_login(ws)
+                self.start_okx_heartbeat(ws)
             else:
                 # Crypto.com recommends waiting before the first request after connect.
                 time.sleep(1)
                 self.send_crypto_auth(ws)
         except RuntimeError as exc:
             print(f"private stream setup failed: {exc}", file=sys.stderr, flush=True)
-            ws.close()
+            # Let run_forever tear down its socket after the callback returns.
+            ws.keep_running = False
 
     def send_binance_subscription(self, ws: websocket.WebSocketApp) -> None:
-        if self.account_type == "cross-margin":
-            listen_token = self.create_binance_margin_listen_token()
-            ws.send(
-                json.dumps(
-                    {
-                        "id": str(uuid.uuid4()),
-                        "method": "userDataStream.subscribe.listenToken",
-                        "params": {"listenToken": listen_token},
-                    },
-                    separators=(",", ":"),
-                )
-            )
-            return
-
         params: dict[str, Any] = {
             "apiKey": self.api_key,
             "recvWindow": 5000,
@@ -276,53 +269,62 @@ class OrderStreamMonitor:
             )
         )
 
-    def create_binance_margin_listen_token(self) -> str:
-        params: dict[str, Any] = {
-            "isIsolated": "false",
-            "validity": 86_400_000,
-            "recvWindow": 5000,
-            "timestamp": int(time.time() * 1000),
-        }
-        payload = urlencode(params, encoding="utf-8")
-        request_body = f"{payload}&signature={hmac_hex(payload, self.secret_key)}"
-        base_url = os.getenv("BINANCE_BASE_URL", "https://api.binance.com").rstrip(
-            "/"
-        )
+    def binance_margin_listen_key_request(
+        self, method: str, listen_key: str | None = None
+    ) -> str | None:
+        base_url = os.getenv("BINANCE_BASE_URL", "https://api.binance.com").rstrip("/")
         try:
-            response = requests.post(
-                f"{base_url}/sapi/v1/userListenToken",
-                headers={
-                    "X-MBX-APIKEY": self.api_key,
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-                data=request_body,
+            response = requests.request(
+                method,
+                f"{base_url}{BINANCE_MARGIN_LISTEN_KEY_PATH}",
+                headers={"X-MBX-APIKEY": self.api_key},
+                data={"listenKey": listen_key} if listen_key is not None else None,
                 timeout=10,
+                allow_redirects=False,
             )
         except requests.RequestException as exc:
             raise RuntimeError(
-                f"could not create Binance Cross Margin listen token: {exc}"
+                f"Binance Cross Margin listen-key {method} failed ({type(exc).__name__})"
             ) from exc
+
+        if not 200 <= response.status_code < 300:
+            try:
+                result = response.json()
+            except ValueError:
+                result = None
+            code = int_or_none(result.get("code")) if isinstance(result, dict) else None
+            detail = f", Binance code {code}" if code is not None else ""
+            raise RuntimeError(
+                f"Binance Cross Margin listen-key {method} failed "
+                f"(HTTP {response.status_code}{detail})"
+            )
+        if method == "PUT":
+            return None  # Binance may return an empty keepalive response.
 
         try:
             result = response.json()
         except ValueError as exc:
             raise RuntimeError(
-                "Binance Cross Margin listen-token endpoint returned invalid JSON"
+                "Binance Cross Margin listen-key response was not valid JSON"
             ) from exc
-        if not response.ok:
-            code = result.get("code") if isinstance(result, dict) else None
-            message = result.get("msg") if isinstance(result, dict) else None
+        key = result.get("listenKey") if isinstance(result, dict) else None
+        if not isinstance(key, str) or not key.strip():
             raise RuntimeError(
-                "Binance Cross Margin listen-token request failed "
-                f"(HTTP {response.status_code}, code={code}, message={message})"
+                "Binance Cross Margin listen-key response did not contain a listenKey"
             )
-        token = result.get("token") if isinstance(result, dict) else None
-        if not token:
-            raise RuntimeError(
-                "Binance Cross Margin listen-token response did not contain a token"
-            )
-        self.margin_token_expiration_ms = int_or_none(result.get("expirationTime"))
-        return str(token)
+        return key
+
+    def refresh_binance_margin_listen_key(
+        self, ws: websocket.WebSocketApp, listen_key: str, stopped: threading.Event
+    ) -> None:
+        while not stopped.wait(BINANCE_MARGIN_KEEPALIVE_SECONDS):
+            try:
+                self.binance_margin_listen_key_request("PUT", listen_key)
+            except RuntimeError as exc:
+                if not stopped.is_set():
+                    print(exc, file=sys.stderr, flush=True)
+                    ws.keep_running = False
+                return
 
     def send_okx_login(self, ws: websocket.WebSocketApp) -> None:
         timestamp = str(time.time())
@@ -398,7 +400,7 @@ class OrderStreamMonitor:
         try:
             payload = json.loads(message)
         except ValueError:
-            print(f"invalid WebSocket JSON: {message}", file=sys.stderr, flush=True)
+            print("invalid WebSocket JSON", file=sys.stderr, flush=True)
             return
 
         try:
@@ -410,8 +412,7 @@ class OrderStreamMonitor:
                 self.handle_crypto(ws, payload)
         except RuntimeError as exc:
             print(f"private stream request failed: {exc}", file=sys.stderr, flush=True)
-            self.print_raw(payload)
-            ws.close()
+            ws.keep_running = False
         except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
             print(f"order event parsing failed: {exc}", file=sys.stderr, flush=True)
             self.print_raw(payload)
@@ -433,7 +434,7 @@ class OrderStreamMonitor:
             return
 
         record = payload.get("event", payload)
-        if record.get("e") == "eventStreamTerminated":
+        if record.get("e") in ("eventStreamTerminated", "listenKeyExpired"):
             raise RuntimeError(
                 f"Binance {self.account_type} user data stream expired"
             )
@@ -702,25 +703,69 @@ class OrderStreamMonitor:
 
         threading.Thread(target=heartbeat, daemon=True).start()
 
+    def run_connection(self) -> None:
+        listen_key = None
+        if self.exchange == "binance" and self.account_type == "cross-margin":
+            try:
+                listen_key = self.binance_margin_listen_key_request("POST")
+            except RuntimeError as exc:
+                print(f"private stream setup failed: {exc}", file=sys.stderr, flush=True)
+                return
+
+        encoded_key = quote(listen_key, safe="") if listen_key else None
+        url = (
+            f"{BINANCE_MARGIN_WS_URL}/{encoded_key}"
+            if encoded_key is not None
+            else self.websocket_url()
+        )
+        stopped = threading.Event()
+        interrupted = False
+
+        def on_open(ws: websocket.WebSocketApp) -> None:
+            self.on_open(ws)
+            if listen_key is not None:
+                threading.Thread(
+                    target=self.refresh_binance_margin_listen_key,
+                    args=(ws, listen_key, stopped),
+                    daemon=True,
+                ).start()
+
+        def redact(message: str) -> str:
+            if listen_key is not None and encoded_key is not None:
+                return message.replace(encoded_key, "[redacted]").replace(
+                    listen_key, "[redacted]"
+                )
+            return message
+
+        def on_error(ws: websocket.WebSocketApp, error: Any) -> None:
+            nonlocal interrupted
+            if isinstance(error, KeyboardInterrupt):
+                interrupted = True
+            else:
+                self.on_error(ws, redact(str(error)))
+
+        def on_close(
+            ws: websocket.WebSocketApp, status: int | None, reason: str | None
+        ) -> None:
+            self.on_close(ws, status, redact(reason) if reason else reason)
+
+        app = websocket.WebSocketApp(
+            url,
+            on_open=on_open,
+            on_message=self.on_message,
+            on_error=on_error,
+            on_close=on_close,
+        )
+        try:
+            app.run_forever(ping_interval=20, ping_timeout=10)
+        finally:
+            stopped.set()
+        if interrupted:
+            raise KeyboardInterrupt
+
     def run(self) -> None:
         while True:
-            app = websocket.WebSocketApp(
-                self.websocket_url(),
-                on_open=self.on_open,
-                on_message=self.on_message,
-                on_error=self.on_error,
-                on_close=self.on_close,
-            )
-            if self.exchange == "okx":
-                original_open = app.on_open
-
-                def okx_open(ws: websocket.WebSocketApp) -> None:
-                    if original_open:
-                        original_open(ws)
-                    self.start_okx_heartbeat(ws)
-
-                app.on_open = okx_open
-            app.run_forever(ping_interval=20, ping_timeout=10)
+            self.run_connection()
             print(
                 f"reconnecting in {self.reconnect_delay:g} seconds...",
                 file=sys.stderr,
