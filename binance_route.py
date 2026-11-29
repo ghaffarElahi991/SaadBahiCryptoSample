@@ -6,7 +6,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 import json
-import math
 import os
 import re
 import time
@@ -112,7 +111,6 @@ def assets_for(leg: Leg, market: dict[str, Any]) -> tuple[str, str]:
 def validate_route(
     legs: list[Leg], start_asset: str, markets: dict[str, dict[str, Any]]
 ) -> list[tuple[str, str]]:
-    current_asset = start_asset
     conversions = []
     for leg in legs:
         market = markets.get(leg.symbol)
@@ -121,10 +119,12 @@ def validate_route(
         if "LIMIT_MAKER" not in market.get("orderTypes", []):
             raise RouteError(f"{leg.symbol} does not list LIMIT_MAKER support")
         spend, receive = assets_for(leg, market)
-        if spend != current_asset:
-            raise RouteError(f"{leg.side} {leg.symbol} needs {spend} but the route has {current_asset}")
+        if not conversions and spend != start_asset:
+            raise RouteError(
+                f"First leg {leg.side} {leg.symbol} spends {spend}. "
+                f"Use --start-asset {spend} and enter the starting amount in {spend}"
+            )
         conversions.append((spend, receive))
-        current_asset = receive
     return conversions
 
 
@@ -173,10 +173,8 @@ def wait_for_proceeds(
     leg: Leg,
     order_id: int,
     receive_asset: str,
-    timeout: float,
 ) -> Decimal:
     params = {"symbol": leg.symbol, "orderId": order_id, "isIsolated": "FALSE"}
-    deadline = time.monotonic() + timeout
     last_status = None
     executed = Decimal(0)
     while True:
@@ -190,13 +188,10 @@ def wait_for_proceeds(
             break
         if status not in {"NEW", "PARTIALLY_FILLED", "PENDING_NEW", "PENDING_CANCEL"}:
             raise RouteError(f"Order ended with status {status} after filling {executed:f}")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise RouteError(f"Fill wait timed out. The order may still be open with {executed:f} filled")
-        time.sleep(min(2, remaining))
+        time.sleep(2)
 
     # The trade history can lag the order status. Confirm every fill before using proceeds.
-    deadline = time.monotonic() + 20
+    waiting_for_trades = False
     while True:
         trades = read("/sapi/v1/margin/myTrades", {**params, "limit": 1000})
         if not isinstance(trades, list):
@@ -205,8 +200,9 @@ def wait_for_proceeds(
         accounted = sum((decimal_value(trade["qty"], "fill quantity") for trade in fills.values()), Decimal(0))
         if fills and accounted == executed:
             break
-        if time.monotonic() >= deadline:
-            raise RouteError("The fills in trade history do not yet match the filled order quantity")
+        if not waiting_for_trades:
+            print(f"{leg.symbol} order_id={order_id} waiting for trade details", flush=True)
+            waiting_for_trades = True
         time.sleep(2)
 
     fill_elapsed_ms = None
@@ -269,11 +265,14 @@ def run_route(args: argparse.Namespace) -> None:
             raise RouteError(f"{leg.side} {leg.symbol} is unavailable on Cross Margin")
 
     print(f"Starting with {amount:f} {args.start_asset} on Binance Cross Margin")
+    previous_asset = args.start_asset
     for leg, (spend_asset, receive_asset) in zip(route, conversions):
+        funding = " | enter amount from existing balance" if spend_asset != previous_asset else ""
         print(
             f"  {spend_asset} -> {receive_asset} | {leg.side} {leg.symbol} | "
-            f"reference={leg.reference} multiplier={leg.multiplier:f}"
+            f"reference={leg.reference} multiplier={leg.multiplier:f}{funding}"
         )
+        previous_asset = receive_asset
     if args.check:
         return
 
@@ -282,16 +281,36 @@ def run_route(args: argparse.Namespace) -> None:
     def read(path: str, params: dict[str, Any] | None = None) -> Any:
         return exchange_request(base_url, path, params, api_key=api_key, secret=secret)
 
-    def require_free_balance(asset: str, spend: Decimal) -> None:
+    def free_balance(asset: str) -> Decimal:
         account = read("/sapi/v1/margin/account")
         free = next(
             (entry["free"] for entry in account["userAssets"] if entry["asset"] == asset),
             "0",
         )
-        if decimal_value(free, f"free {asset} balance") < spend:
-            raise RouteError(f"Cross Margin has {free} free {asset} but the order needs {spend:f}")
+        return decimal_value(free, f"free {asset} balance")
 
+    def require_free_balance(asset: str, spend: Decimal, free: Decimal) -> None:
+        if free < spend:
+            raise RouteError(f"Cross Margin has {free:f} free {asset} but the order needs {spend:f}")
+
+    previous_asset = args.start_asset
     for index, (leg, (spend_asset, receive_asset)) in enumerate(zip(route, conversions), 1):
+        free = free_balance(spend_asset)
+        if spend_asset != previous_asset:
+            if free <= 0:
+                raise RouteError(f"Leg {index} needs {spend_asset}. No free {spend_asset} in Cross Margin")
+            entered_amount = input(
+                f"\nLeg {index}/{len(route)} {leg.side} {leg.symbol} needs existing {spend_asset}. "
+                f"Enter how much to spend (free {free:f} {spend_asset}, blank to stop): "
+            ).strip()
+            if not entered_amount:
+                print("Route stopped before submitting this leg")
+                return
+            amount = decimal_value(entered_amount, f"{spend_asset} spend amount")
+            if amount <= 0:
+                raise RouteError(f"{spend_asset} spend amount must be positive")
+            require_free_balance(spend_asset, amount, free)
+
         decision = resolve_dynamic_price(
             exchange="binance", instrument=leg.symbol, order_side=leg.side,
             price_mode=args.price_mode, book_side=leg.reference, price_offset="0",
@@ -300,7 +319,7 @@ def run_route(args: argparse.Namespace) -> None:
             timeout=10,
         )
         price, quantity, spend = size_order(leg, markets[leg.symbol], amount, Decimal(decision.price))
-        require_free_balance(spend_asset, spend)
+        require_free_balance(spend_asset, spend, free)
         print(
             f"\nLeg {index}/{len(route)} | {leg.side} {leg.symbol} | quantity={quantity:f} "
             f"price={price:f} | spend up to {spend:f} {spend_asset} | "
@@ -310,7 +329,7 @@ def run_route(args: argparse.Namespace) -> None:
             print("Route stopped before submitting this leg")
             return
 
-        require_free_balance(spend_asset, spend)
+        require_free_balance(spend_asset, spend, free_balance(spend_asset))
         client_id = "route-" + uuid4().hex[:28]
         params = {
             "symbol": leg.symbol, "side": leg.side, "type": "LIMIT_MAKER",
@@ -323,11 +342,12 @@ def run_route(args: argparse.Namespace) -> None:
         try:
             order = exchange_request(base_url, "/sapi/v1/margin/order", params, api_key=api_key, secret=secret, method="POST")
             print(f"order_latency_ms={(time.perf_counter() - started) * 1000:.3f} order_id={order['orderId']}", flush=True)
-            amount = wait_for_proceeds(read, leg, order["orderId"], receive_asset, args.fill_timeout)
+            amount = wait_for_proceeds(read, leg, order["orderId"], receive_asset)
         except (RouteError, KeyError, TypeError, KeyboardInterrupt) as exc:
             reason = str(exc) or "Interrupted"
             raise RouteError(f"{reason}. Check {leg.symbol} client_order_id={client_id} before restarting") from None
         print(f"Net proceeds: {amount:f} {receive_asset}", flush=True)
+        previous_asset = receive_asset
 
     print(f"Route complete. Final leg returned {amount:f} {conversions[-1][1]}")
 
@@ -337,11 +357,8 @@ def main() -> None:
     parser.add_argument("amount", help="Starting quantity to use for this run")
     parser.add_argument("--start-asset", type=str.upper, default="USDT", help="Starting asset (default: USDT)")
     parser.add_argument("--price-mode", choices=("rest", "websocket"), default="rest", help="Quote source (default: rest)")
-    parser.add_argument("--fill-timeout", type=float, default=300, help="Seconds to wait for each fill (default: 300)")
     parser.add_argument("--check", action="store_true", help="Validate and print the route without submitting orders")
     args = parser.parse_args()
-    if not math.isfinite(args.fill_timeout) or args.fill_timeout <= 0:
-        parser.error("--fill-timeout must be positive and finite")
     try:
         run_route(args)
     except (EOFError, KeyboardInterrupt):

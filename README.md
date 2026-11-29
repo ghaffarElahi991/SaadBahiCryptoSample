@@ -480,7 +480,7 @@ Trading fees can make the free balance smaller than the original purchased quant
 
 Set `BINANCE_ROUTE` in your local `.env`. Each comma-separated leg uses `SYMBOL:SIDE:MULTIPLIER:REFERENCE`, with `bid` or `ask` for the reference.
 
-Buying `ETHBTC` spends BTC. If your starting balance is USDT, include a funding leg explicitly. This example uses a multiplier of `0` for that leg, so it buys at the best bid.
+Buying `ETHBTC` spends BTC. This example gets BTC from a `BTCUSDT` buy at the best bid before spending it on `ETHBTC`.
 
 ```dotenv
 BINANCE_ROUTE=BTCUSDT:BUY:0:bid,ETHBTC:BUY:2:bid,SOLETH:BUY:1:bid,SOLUSDT:SELL:3:ask
@@ -497,9 +497,11 @@ If you already hold BTC and want the three-leg route, remove `BTCUSDT:BUY:0:bid,
 
 The runner keeps the amount in memory for the current session. Review the displayed quantity and price and type `SEND` for each live, post-only order. The runner checks the free Cross Margin balance before the prompt and again before submission. The next leg uses the net proceeds only after the previous order reports `FILLED` and its trade fees are available. Quantity rounding can leave residual balances in the account. Orders use Cross Margin funds with automatic borrowing disabled.
 
+When a leg spends a different asset from the previous leg’s proceeds, the runner asks how much of the available Cross Margin balance to spend. For example, `SOLUSDT:BUY:3:bid,SOLETH:BUY:1:bid,SOLUSDT:SELL:3:ask` prompts for an ETH amount before sizing `BUY SOLETH`. The final sell uses the net SOL from that `SOLETH` buy. SOL from the first leg stays in the account.
+
 After each full fill, the runner prints `fill_elapsed_seconds` and `fill_elapsed_ms` using Binance’s order creation and final trade timestamps.
 
-The default quote source is REST. Use `--price-mode websocket` with a running `websocket_cache.py` collector for every symbol in the route to use Redis quotes. The default fill wait is 300 seconds and supports `--fill-timeout SECONDS`. An error or timeout stops the route. An already submitted order can remain open and should be checked before starting another run.
+The default quote source is REST. Use `--price-mode websocket` with a running `websocket_cache.py` collector for every symbol in the route to use Redis quotes. The runner waits for each order to fill without a fill deadline. A canceled, expired, or rejected order stops the route. Press `Ctrl+C` to stop waiting. An already submitted order may remain open.
 
 ## OKX commands
 
