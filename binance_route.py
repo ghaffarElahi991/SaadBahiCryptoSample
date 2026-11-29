@@ -235,7 +235,9 @@ def run_route(args: argparse.Namespace) -> None:
     route = read_route(required_env("BINANCE_ROUTE"))
     base_url = os.getenv("BINANCE_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
     symbols = list(dict.fromkeys(leg.symbol for leg in route))
-    info = exchange_request(base_url, "/api/v3/exchangeInfo", {"symbols": json.dumps(symbols)})
+    # Binance validates the decoded symbols parameter and rejects whitespace.
+    symbols_json = json.dumps(symbols, separators=(",", ":"))
+    info = exchange_request(base_url, "/api/v3/exchangeInfo", {"symbols": symbols_json})
     markets = {market["symbol"]: market for market in info["symbols"]}
     conversions = validate_route(route, args.start_asset, markets)
     api_key = required_env("BINANCE_API_KEY")
