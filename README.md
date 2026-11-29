@@ -28,6 +28,8 @@ Python command-line tools for placing Spot orders on Binance, OKX, and Crypto.co
 | `order_stream.py` | Stream private order/fill updates and measure fill time |
 | `market_data.py` | Shared REST, Redis, and price-calculation logic |
 | `binance_orders.py` | Read Binance orders and balances |
+| `binance_fill_time.py` | Measure time to full fill for one Binance order |
+| `binance_route.py` | Run a configurable Binance Cross Margin route with manual order confirmation |
 | `.env` | API credentials and Redis URL |
 | `requirment.txt` | Python dependencies |
 
@@ -252,6 +254,15 @@ python order_stream.py binance SOLUSDT \
 
 The Cross Margin monitor uses Binance's [V2 margin user data stream](https://developers.binance.com/en/docs/products/margin-trading/change-log#2026-09-25), which resolves the `-3086` migration error. It refreshes the listen key in the background and requests a key again on reconnect.
 
+Add `--account-updates` to see live free and locked balances, balance deltas, liability changes, and margin-level events alongside orders.
+
+```bash
+python order_stream.py binance SOLUSDT --account-type cross-margin --account-updates \
+  --log-file order_events_binance_margin.jsonl
+```
+
+The symbol filters order events. Account updates cover all assets and arrive as Binance pushes changes. Binance V2 can also send isolated margin balance events, so balance events are labeled `margin`. Liability and margin-level events are specific to Cross Margin. For a full Cross Margin snapshot, run `python binance_orders.py --account-type cross-margin account`.
+
 Monitor all Binance symbols:
 
 ```bash
@@ -463,6 +474,29 @@ python binance_orders.py balance BTC
 
 Trading fees can make the free balance smaller than the original purchased quantity. Always use the `free` balance and an exchange-valid quantity step when selling.
 
+## Binance Cross Margin route runner
+
+Set `BINANCE_ROUTE` in your local `.env`. Each comma-separated leg uses `SYMBOL:SIDE:MULTIPLIER:REFERENCE`, with `bid` or `ask` for the reference.
+
+Buying `ETHBTC` spends BTC. If your starting balance is USDT, include a funding leg explicitly. This example uses a multiplier of `0` for that leg, so it buys at the best bid.
+
+```dotenv
+BINANCE_ROUTE=BTCUSDT:BUY:0:bid,ETHBTC:BUY:2:bid,SOLETH:BUY:1:bid,SOLUSDT:SELL:3:ask
+```
+
+Validate the route, then launch it with a starting amount such as `100` USDT.
+
+```bash
+python binance_route.py 100 --check
+python binance_route.py 100
+```
+
+If you already hold BTC and want the three-leg route, remove `BTCUSDT:BUY:0:bid,` from the config and run `python binance_route.py 0.001 --start-asset BTC` with your chosen BTC amount.
+
+The runner keeps the amount in memory for the current session. Review the displayed quantity and price and type `SEND` for each live, post-only order. The next leg uses the net proceeds only after the previous order reports `FILLED` and its trade fees are available. Quantity rounding can leave residual balances in the account. Orders use Cross Margin funds with automatic borrowing disabled.
+
+The default quote source is REST. Use `--price-mode websocket` with a running `websocket_cache.py` collector for every symbol in the route to use Redis quotes. The default fill wait is 300 seconds and supports `--fill-timeout SECONDS`. An error or timeout stops the route. An already submitted order can remain open and should be checked before starting another run.
+
 ## OKX commands
 
 OKX symbols use hyphens, such as `BTC-USDT`, and sides are lowercase.
@@ -571,6 +605,16 @@ order_latency_ms=362.307
 
 `order_latency_ms` measures the authenticated HTTP order request from immediately before sending until the response arrives. It does not measure time until the order fills.
 
+### Measure the time to full fill for one Binance order
+
+Use the `orderId` from `binance.py` or `order_id` from `binance_route.py`. Replace `123456789` with your order ID.
+
+```bash
+python binance_fill_time.py SOLUSDT 123456789 --account-type cross-margin
+```
+
+The watcher polls for up to 300 seconds and reports `fill_elapsed_seconds` from Binance’s order creation and final trade timestamps. It also works on already-filled orders when their trade records are available. Use `--wait-timeout 0` for a one-time check. Omit `--account-type cross-margin` for Spot orders.
+
 ## Useful help commands
 
 ```bash
@@ -580,6 +624,7 @@ python crypto_com.py --help
 python websocket_cache.py --help
 python order_stream.py --help
 python binance_orders.py --help
+python binance_fill_time.py --help
 ```
 
 ## Common errors

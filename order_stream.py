@@ -65,6 +65,11 @@ def parse_args() -> argparse.Namespace:
         help="Binance account stream to monitor (default: spot)",
     )
     parser.add_argument(
+        "--account-updates",
+        action="store_true",
+        help="Include balance, liability, and margin-level events on Binance Cross Margin",
+    )
+    parser.add_argument(
         "--demo",
         action="store_true",
         help="Use OKX Demo Trading private WebSocket",
@@ -76,7 +81,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--log-file",
-        help="Append normalized order and fill events as JSON Lines",
+        help="Append normalized events as JSON Lines",
     )
     parser.add_argument(
         "--reconnect-delay",
@@ -89,6 +94,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--demo is only supported for OKX")
     if args.account_type != "spot" and args.exchange != "binance":
         parser.error("--account-type cross-margin is only supported for Binance")
+    if args.account_updates and args.account_type != "cross-margin":
+        parser.error("--account-updates requires binance --account-type cross-margin")
     if args.reconnect_delay < 0:
         parser.error("--reconnect-delay cannot be negative")
     return args
@@ -149,6 +156,7 @@ class OrderStreamMonitor:
         self.exchange = args.exchange
         self.instrument = args.instrument.upper() if args.instrument else None
         self.account_type = getattr(args, "account_type", "spot")
+        self.account_updates = getattr(args, "account_updates", False)
         self.demo = args.demo
         self.raw = args.raw
         self.reconnect_delay = args.reconnect_delay
@@ -434,11 +442,14 @@ class OrderStreamMonitor:
             return
 
         record = payload.get("event", payload)
-        if record.get("e") in ("eventStreamTerminated", "listenKeyExpired"):
+        event_name = record.get("e")
+        if event_name in ("eventStreamTerminated", "listenKeyExpired"):
             raise RuntimeError(
                 f"Binance {self.account_type} user data stream expired"
             )
-        if record.get("e") != "executionReport":
+        if event_name != "executionReport":
+            if self.account_updates:
+                self.handle_binance_account_update(event_name, record)
             return
         if self.instrument and record.get("s") != self.instrument:
             return
@@ -498,6 +509,49 @@ class OrderStreamMonitor:
         self.emit("order_update", details)
         if status in TERMINAL_STATES:
             self.binance_fees.pop(fee_key, None)
+
+    def handle_binance_account_update(
+        self, event_name: str | None, record: dict[str, Any]
+    ) -> None:
+        # Binance V2 also delivers isolated margin balances in the same format.
+        details: dict[str, Any] = {
+            "exchange": "binance",
+            "account_type": "margin",
+            "event_time_ms": int_or_none(record.get("E")),
+        }
+        if event_name == "outboundAccountPosition":
+            event_type = "account_update"
+            details["updated_at_ms"] = int_or_none(record.get("u"))
+            details["balances"] = [
+                {"asset": balance["a"], "free": balance["f"], "locked": balance["l"]}
+                for balance in record["B"]
+            ]
+        elif event_name == "balanceUpdate":
+            event_type = "balance_update"
+            details.update(
+                asset=record.get("a"),
+                balance_delta=record.get("d"),
+                cleared_at_ms=int_or_none(record.get("T")),
+            )
+        elif event_name == "marginLevelChange":
+            event_type = "margin_level_change"
+            details.update(
+                account_type="cross-margin",
+                margin_level=record.get("l"),
+                status=record.get("s"),
+            )
+        elif event_name == "liabilityChange":
+            event_type = "liability_change"
+            details.update(account_type="cross-margin", change_type=record.get("t"))
+            details["liabilities"] = [
+                {"asset": debt["a"], "principal": debt["p"], "interest": debt["i"]}
+                for debt in record["L"]
+            ]
+        else:
+            return
+
+        self.print_raw(record)
+        self.emit(event_type, details)
 
     def handle_okx(
         self, ws: websocket.WebSocketApp, payload: dict[str, Any]
