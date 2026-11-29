@@ -80,6 +80,11 @@ def parse_args() -> argparse.Namespace:
         help="Print recognized raw exchange events before normalized events",
     )
     parser.add_argument(
+        "--pretty",
+        action="store_true",
+        help="Show readable order, fill, and account summaries in the terminal",
+    )
+    parser.add_argument(
         "--log-file",
         help="Append normalized events as JSON Lines",
     )
@@ -151,6 +156,87 @@ def is_positive_decimal(value: Any) -> bool:
         return False
 
 
+def display_decimal(value: Any) -> str:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return "n/a"
+    if not number.is_finite():
+        return "n/a"
+    text = format(number, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def format_terminal_event(event: dict[str, Any]) -> str:
+    received_s, received_ms = divmod(event["received_at_ms"], 1000)
+    time_text = time.strftime("%H:%M:%S", time.gmtime(received_s))
+    columns = [f"{time_text}.{received_ms:03d} UTC"]
+    kind = event["event_type"]
+
+    if kind in {"order_update", "fill"}:
+        status = str(event.get("status") or "UNKNOWN").upper()
+        if kind == "fill":
+            label = "TRADE FILL"
+        elif status in {"NEW", "LIVE", "ACTIVE"}:
+            label = "ORDER RECEIVED"
+        else:
+            label = status.replace("_", " ")
+        side = str(event.get("side") or "").upper()
+        symbol = event.get("symbol") or "unknown symbol"
+        order_id = event.get("order_id") or event.get("client_order_id") or "n/a"
+        columns.extend([f"{label:<16}", f"{side} {symbol}".strip(), f"order #{order_id}"])
+
+        if kind == "fill":
+            columns.append(f"fill {display_decimal(event.get('fill_quantity'))}")
+            columns.append(f"price {display_decimal(event.get('fill_price'))}")
+        else:
+            quantity = display_decimal(event.get("order_quantity"))
+            filled = event.get("cumulative_fill_quantity")
+            if status in {"PARTIALLY_FILLED", "FILLED"} or is_positive_decimal(filled):
+                columns.append(f"filled {display_decimal(filled)} / {quantity}")
+                average = event.get("average_fill_price")
+                if is_positive_decimal(average):
+                    columns.append(f"avg {display_decimal(average)}")
+            else:
+                columns.append(f"qty {quantity}")
+                limit = event.get("limit_price")
+                if is_positive_decimal(limit):
+                    columns.append(f"limit {display_decimal(limit)}")
+            if status == "FILLED":
+                duration = event.get("fill_elapsed_ms")
+                if duration is not None:
+                    columns.append(f"took {Decimal(duration) / 1000:.3f} s")
+                else:
+                    columns.append("fill time unavailable")
+    elif kind == "account_update":
+        columns.append("MARGIN BALANCES")
+        columns.extend(
+            f"{balance['asset']} free {display_decimal(balance['free'])}, "
+            f"locked {display_decimal(balance['locked'])}"
+            for balance in event["balances"]
+        )
+    elif kind == "balance_update":
+        delta = display_decimal(event.get("balance_delta"))
+        if is_positive_decimal(delta):
+            delta = "+" + delta
+        columns.extend(["BALANCE CHANGE", f"{event.get('asset')} {delta}"])
+    elif kind == "margin_level_change":
+        columns.extend(["MARGIN LEVEL", display_decimal(event.get("margin_level"))])
+        if event.get("status"):
+            columns.append(str(event["status"]).replace("_", " "))
+    elif kind == "liability_change":
+        columns.append(f"LIABILITY CHANGE ({event.get('change_type') or 'UNKNOWN'})")
+        columns.extend(
+            f"{debt['asset']} principal {display_decimal(debt['principal'])}, "
+            f"interest {display_decimal(debt['interest'])}"
+            for debt in event["liabilities"]
+        )
+    else:
+        return json.dumps(event, separators=(",", ":"), ensure_ascii=False)
+
+    return " | ".join(columns)
+
+
 class OrderStreamMonitor:
     def __init__(self, args: argparse.Namespace) -> None:
         self.exchange = args.exchange
@@ -159,6 +245,7 @@ class OrderStreamMonitor:
         self.account_updates = getattr(args, "account_updates", False)
         self.demo = args.demo
         self.raw = args.raw
+        self.pretty = getattr(args, "pretty", False)
         self.reconnect_delay = args.reconnect_delay
         self.first_seen: dict[tuple[str, str], float] = {}
         self.binance_fees: dict[tuple[str, str], dict[str, Decimal]] = defaultdict(
@@ -206,7 +293,7 @@ class OrderStreamMonitor:
             **details,
         }
         line = json.dumps(event, separators=(",", ":"), ensure_ascii=False)
-        print(line, flush=True)
+        print(format_terminal_event(event) if self.pretty else line, flush=True)
         if self.log_handle:
             self.log_handle.write(line + "\n")
 

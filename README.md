@@ -236,7 +236,7 @@ The collector expires its key after 30 seconds without an update. The order scri
 
 ## Live order and fill stream
 
-Start the private order stream **before** placing an order. It prints every accepted, partially filled, filled, canceled, expired, or rejected order update as normalized JSON.
+Start the private order stream **before** placing an order. It prints order updates as normalized JSON by default. Add `--pretty` for readable terminal summaries.
 
 ### Binance order stream
 
@@ -257,9 +257,11 @@ The Cross Margin monitor uses Binance's [V2 margin user data stream](https://dev
 Add `--account-updates` to see live free and locked balances, balance deltas, liability changes, and margin-level events alongside orders.
 
 ```bash
-python order_stream.py binance SOLUSDT --account-type cross-margin --account-updates \
+python order_stream.py binance --account-type cross-margin --account-updates --pretty \
   --log-file order_events_binance_margin.jsonl
 ```
+
+In pretty mode, match `ORDER RECEIVED`, `PARTIALLY FILLED`, and `FILLED` lines by symbol and order ID. The `FILLED` line shows the time from order creation to full fill in seconds when those timestamps are available. The log file still records each event as JSON Lines.
 
 The symbol filters order events. Account updates cover all assets and arrive as Binance pushes changes. Binance V2 can also send isolated margin balance events, so balance events are labeled `margin`. Liability and margin-level events are specific to Cross Margin. For a full Cross Margin snapshot, run `python binance_orders.py --account-type cross-margin account`.
 
@@ -493,7 +495,9 @@ python binance_route.py 100
 
 If you already hold BTC and want the three-leg route, remove `BTCUSDT:BUY:0:bid,` from the config and run `python binance_route.py 0.001 --start-asset BTC` with your chosen BTC amount.
 
-The runner keeps the amount in memory for the current session. Review the displayed quantity and price and type `SEND` for each live, post-only order. The next leg uses the net proceeds only after the previous order reports `FILLED` and its trade fees are available. Quantity rounding can leave residual balances in the account. Orders use Cross Margin funds with automatic borrowing disabled.
+The runner keeps the amount in memory for the current session. Review the displayed quantity and price and type `SEND` for each live, post-only order. The runner checks the free Cross Margin balance before the prompt and again before submission. The next leg uses the net proceeds only after the previous order reports `FILLED` and its trade fees are available. Quantity rounding can leave residual balances in the account. Orders use Cross Margin funds with automatic borrowing disabled.
+
+After each full fill, the runner prints `fill_elapsed_seconds` and `fill_elapsed_ms` using Binance’s order creation and final trade timestamps.
 
 The default quote source is REST. Use `--price-mode websocket` with a running `websocket_cache.py` collector for every symbol in the route to use Redis quotes. The default fill wait is 300 seconds and supports `--fill-timeout SECONDS`. An error or timeout stops the route. An already submitted order can remain open and should be checked before starting another run.
 

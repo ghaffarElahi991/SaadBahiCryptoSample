@@ -209,6 +209,25 @@ def wait_for_proceeds(
             raise RouteError("The fills in trade history do not yet match the filled order quantity")
         time.sleep(2)
 
+    fill_elapsed_ms = None
+    try:
+        created_ms = int(order["time"])
+        trade_times = [int(trade["time"]) for trade in fills.values()]
+        if 0 < created_ms <= min(trade_times):
+            fill_elapsed_ms = max(trade_times) - created_ms
+    except (KeyError, TypeError, ValueError):
+        pass
+
+    if fill_elapsed_ms is None:
+        print(f"{leg.symbol} order_id={order_id} fill_elapsed_seconds=unavailable", flush=True)
+    else:
+        seconds = Decimal(fill_elapsed_ms) / 1000
+        print(
+            f"{leg.symbol} order_id={order_id} fill_elapsed_seconds={seconds:.3f} "
+            f"fill_elapsed_ms={fill_elapsed_ms}",
+            flush=True,
+        )
+
     fees: dict[str, Decimal] = {}
     for trade in fills.values():
         commission = decimal_value(trade["commission"], "fill commission")
@@ -263,6 +282,15 @@ def run_route(args: argparse.Namespace) -> None:
     def read(path: str, params: dict[str, Any] | None = None) -> Any:
         return exchange_request(base_url, path, params, api_key=api_key, secret=secret)
 
+    def require_free_balance(asset: str, spend: Decimal) -> None:
+        account = read("/sapi/v1/margin/account")
+        free = next(
+            (entry["free"] for entry in account["userAssets"] if entry["asset"] == asset),
+            "0",
+        )
+        if decimal_value(free, f"free {asset} balance") < spend:
+            raise RouteError(f"Cross Margin has {free} free {asset} but the order needs {spend:f}")
+
     for index, (leg, (spend_asset, receive_asset)) in enumerate(zip(route, conversions), 1):
         decision = resolve_dynamic_price(
             exchange="binance", instrument=leg.symbol, order_side=leg.side,
@@ -272,6 +300,7 @@ def run_route(args: argparse.Namespace) -> None:
             timeout=10,
         )
         price, quantity, spend = size_order(leg, markets[leg.symbol], amount, Decimal(decision.price))
+        require_free_balance(spend_asset, spend)
         print(
             f"\nLeg {index}/{len(route)} | {leg.side} {leg.symbol} | quantity={quantity:f} "
             f"price={price:f} | spend up to {spend:f} {spend_asset} | "
@@ -281,10 +310,7 @@ def run_route(args: argparse.Namespace) -> None:
             print("Route stopped before submitting this leg")
             return
 
-        account = read("/sapi/v1/margin/account")
-        free = next((entry["free"] for entry in account["userAssets"] if entry["asset"] == spend_asset), "0")
-        if decimal_value(free, f"free {spend_asset} balance") < spend:
-            raise RouteError(f"Cross Margin has {free} free {spend_asset} but the order needs {spend:f}")
+        require_free_balance(spend_asset, spend)
         client_id = "route-" + uuid4().hex[:28]
         params = {
             "symbol": leg.symbol, "side": leg.side, "type": "LIMIT_MAKER",
